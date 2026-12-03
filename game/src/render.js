@@ -1,270 +1,339 @@
-// render.js — camera, HUD, minimap and particles.
-//
-// The world is painted once (track.js paintWorld) onto a static canvas; each
-// frame blits the visible slice of it, then skid marks, cars and particles,
-// then the HUD. The HUD is drawn on the same canvas so screenshots capture the
-// whole game exactly as the player sees it.
+// render.js — camera, particles, HUD, minimap and screens.
+// The static world is painted once to an offscreen canvas (track.js) and
+// blitted each frame; cars, skid marks, dust and the whole interface are
+// drawn on top. The HUD is drawn on the canvas itself so screenshots capture it.
 
-import { SAMPLES, SAMPLE_COUNT, WORLD, ROAD_HALF, TOTAL_LAPS, CHECKPOINTS, TRACK_LENGTH } from './track.js';
-import { kmh, drawCar } from './car.js';
-import { formatTime, positionOf } from './race.js';
+import { WORLD_HEIGHT, WORLD_WIDTH, mulberry32, paintWorldCanvas } from './track.js';
+import { drawCar } from './car.js';
+import { formatTime } from './race.js';
 
-export const VIEW_W = 1280;
-export const VIEW_H = 720;
+export const CANVAS_WIDTH = 1280;
+export const CANVAS_HEIGHT = 720;
 
-// --- particles --------------------------------------------------------------
+const MAX_SKIDS = 500;
+const MAX_DUST = 220;
 
-/** Skid marks (persistent, fading) and dust puffs (short-lived). */
-export function makeParticles() {
+/** Make a renderer for a canvas: paints the world once, owns the camera and
+ *  the particle stores (skid marks, dust puffs). */
+export function createRenderer(canvas, track, seed) {
+  const renderer = {
+    canvas,
+    ctx: canvas.getContext('2d'),
+    worldCanvas: paintWorldCanvas(track, seed),
+    random: mulberry32(seed + 77),
+    skids: [],
+    dust: [],
+    camera: { x: WORLD_WIDTH / 2, y: WORLD_HEIGHT / 2, zoom: 0.6, mode: 'follow' },
+  };
+  return renderer;
+}
+
+/** Particle effects, called from car physics (or a stub headlessly). */
+export function makeEffects(renderer) {
   return {
-    skids: [], // { x, y, angle, life }
-    dust: [], // { x, y, r, life }
-    pushSkid(x, y, angle) {
-      this.skids.push({ x, y, angle, life: 1 });
-      if (this.skids.length > 420) this.skids.splice(0, this.skids.length - 420);
+    addSkidMark(x1, y1, x2, y2) {
+      renderer.skids.push({ x1, y1, x2, y2, life: 1 });
+      if (renderer.skids.length > MAX_SKIDS) renderer.skids.splice(0, renderer.skids.length - MAX_SKIDS);
     },
-    pushDust(x, y) {
-      if (this.dust.length > 90) return;
-      this.dust.push({ x: x + (Math.random() - 0.5) * 20, y: y + (Math.random() - 0.5) * 20, r: 6 + Math.random() * 10, life: 1 });
-    },
-    step(dt) {
-      for (const s of this.skids) s.life -= dt * 0.12;
-      this.skids = this.skids.filter((s) => s.life > 0);
-      for (const d of this.dust) {
-        d.life -= dt * 1.8;
-        d.r += dt * 26;
-      }
-      this.dust = this.dust.filter((d) => d.life > 0);
+    addDust(x, y, onSand) {
+      const r = renderer.random;
+      renderer.dust.push({
+        x: x + (r() - 0.5) * 14,
+        y: y + (r() - 0.5) * 14,
+        radius: 6 + r() * 8,
+        life: 1,
+        onSand,
+      });
+      if (renderer.dust.length > MAX_DUST) renderer.dust.splice(0, renderer.dust.length - MAX_DUST);
     },
   };
 }
 
-// --- camera -----------------------------------------------------------------
-
-/** Smooth follow camera: position lerps to the player, clamped to the world. */
-export function makeCamera() {
-  return { x: 700, y: 1950, zoom: 1 };
-}
-
-export function stepCamera(cam, target, dt) {
-  const k = 1 - Math.exp(-dt * 5);
-  cam.x += (target.x - cam.x) * k;
-  cam.y += (target.y - cam.y) * k;
-  cam.x = Math.max(VIEW_W / 2 - 40, Math.min(WORLD.width - VIEW_W / 2 + 40, cam.x));
-  cam.y = Math.max(VIEW_H / 2 - 40, Math.min(WORLD.height - VIEW_H / 2 + 40, cam.y));
-}
-
-// --- frame ------------------------------------------------------------------
-
-/**
- * Draw one frame. `race` holds the cars and state; `worldCanvas` is the static
- * paint; `cam` the camera; `flash` is 1 on the frame the lights go out.
- */
-export function drawFrame(g, race, worldCanvas, cam, particles, time) {
-  g.clearRect(0, 0, VIEW_W, VIEW_H);
-  g.save();
-  const scale = cam.zoom;
-  g.translate(VIEW_W / 2, VIEW_H / 2);
-  g.scale(scale, scale);
-  g.translate(-cam.x, -cam.y);
-
-  // Static world.
-  g.drawImage(worldCanvas, 0, 0);
-
-  // Skid marks.
-  for (const s of particles.skids) {
-    g.save();
-    g.translate(s.x, s.y);
-    g.rotate(s.angle);
-    g.fillStyle = `rgba(20,20,20,${0.5 * s.life})`;
-    g.fillRect(-14, -3, 28, 6);
-    g.restore();
+export function updateParticles(renderer, dt) {
+  for (const s of renderer.skids) s.life -= dt * 0.12;
+  renderer.skids = renderer.skids.filter((s) => s.life > 0);
+  for (const d of renderer.dust) {
+    d.life -= dt * 1.4;
+    d.radius += dt * 22;
   }
+  renderer.dust = renderer.dust.filter((d) => d.life > 0);
+}
 
-  // Cars, furthest first is unnecessary top-down; draw AI then the player.
-  const cars = [...race.cars].sort((a, b) => (a.isPlayer ? 1 : 0) - (b.isPlayer ? 1 : 0));
-  for (const car of cars) drawCar(g, car);
+/** Follow the player smoothly; fixed mode holds a set camera (shot scenes). */
+export function updateCamera(renderer, player, dt) {
+  const cam = renderer.camera;
+  if (cam.mode === 'fixed') return;
+  const targetZoom = 0.6;
+  const k = 1 - Math.exp(-3.5 * dt);
+  cam.x += (player.x - cam.x) * k;
+  cam.y += (player.y - cam.y) * k;
+  cam.zoom += (targetZoom - cam.zoom) * k;
+}
 
-  // Dust puffs.
-  for (const d of particles.dust) {
-    g.fillStyle = `rgba(214,196,150,${0.5 * d.life})`;
-    g.beginPath();
-    g.arc(d.x, d.y, d.r, 0, Math.PI * 2);
-    g.fill();
+/** Set a fixed camera (used by the ?shot=start scene). */
+export function setFixedCamera(renderer, x, y, zoom) {
+  renderer.camera.mode = 'fixed';
+  renderer.camera.x = x;
+  renderer.camera.y = y;
+  renderer.camera.zoom = zoom;
+}
+
+function drawSkidsAndDust(ctx, renderer) {
+  ctx.lineCap = 'round';
+  for (const s of renderer.skids) {
+    ctx.strokeStyle = `rgba(20,20,20,${0.5 * s.life})`;
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(s.x1, s.y1);
+    ctx.lineTo(s.x2, s.y2);
+    ctx.stroke();
   }
-  g.restore();
-
-  drawHud(g, race, time);
+  for (const d of renderer.dust) {
+    ctx.fillStyle = d.onSand
+      ? `rgba(232,210,154,${0.55 * d.life})`
+      : `rgba(160,150,120,${0.45 * d.life})`;
+    ctx.beginPath();
+    ctx.arc(d.x, d.y, d.radius, 0, Math.PI * 2);
+    ctx.fill();
+  }
 }
 
-// --- HUD --------------------------------------------------------------------
-
-function panel(g, x, y, w, h) {
-  g.fillStyle = 'rgba(10,14,20,0.72)';
-  g.beginPath();
-  g.roundRect(x, y, w, h, 10);
-  g.fill();
-  g.strokeStyle = 'rgba(255,255,255,0.25)';
-  g.lineWidth = 1.5;
-  g.stroke();
+function panel(ctx, x, y, w, h) {
+  ctx.fillStyle = 'rgba(10,14,20,0.72)';
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, 10);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
 }
 
-function drawHud(g, race, time) {
-  const player = race.cars[0];
-  const pos = positionOf(player, race.cars);
-  const lap = Math.min(player.lap + 1, TOTAL_LAPS);
+function drawHud(ctx, game) {
+  const { race, player } = game;
+  const s = race.states.get(player);
+  const kmh = Math.round(Math.abs(player.speed) * 0.95);
 
-  // Top-left: lap, position, times.
-  panel(g, 16, 14, 250, 118);
-  g.fillStyle = '#ffd23e';
-  g.font = 'bold 30px sans-serif';
-  g.textAlign = 'left';
-  g.textBaseline = 'alphabetic';
-  g.fillText(`LAP ${lap}/${TOTAL_LAPS}`, 30, 50);
-  g.fillStyle = '#fff';
-  g.font = 'bold 22px sans-serif';
-  g.fillText(`POS ${pos}/${race.cars.length}`, 30, 80);
-  g.fillStyle = '#cfe3ff';
-  g.font = '20px sans-serif';
-  g.fillText(`TIME ${formatTime(race.raceTime)}`, 30, 108);
-  g.fillText(`BEST ${formatTime(player.bestLap)}`, 30, 128);
+  // Top-left: lap, position, time, best lap.
+  panel(ctx, 16, 16, 218, 108);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 24px Arial, sans-serif';
+  ctx.fillText(`LAP ${Math.min(s.lap, 3)}/3`, 30, 46);
+  ctx.fillStyle = '#ffd23e';
+  ctx.fillText(`POS ${s.position}/4`, 132, 46);
+  ctx.fillStyle = '#d7dee8';
+  ctx.font = 'bold 17px Arial, sans-serif';
+  ctx.fillText(`TIME  ${formatTime(race.time)}`, 30, 78);
+  ctx.fillText(`BEST  ${formatTime(s.bestLap)}`, 30, 104);
 
-  // Top-right: speed, big digits + bar.
-  const speed = kmh(player);
-  panel(g, VIEW_W - 226, 14, 210, 96);
-  g.fillStyle = '#fff';
-  g.font = 'bold 52px sans-serif';
-  g.textAlign = 'right';
-  g.fillText(String(speed), VIEW_W - 66, 68);
-  g.font = 'bold 18px sans-serif';
-  g.fillStyle = '#ffd23e';
-  g.fillText('km/h', VIEW_W - 30, 68);
-  const frac = Math.min(1, speed / 210);
-  g.fillStyle = 'rgba(255,255,255,0.2)';
-  g.fillRect(VIEW_W - 210, 84, 178, 10);
-  g.fillStyle = frac > 0.85 ? '#ff5a5a' : '#37d67a';
-  g.fillRect(VIEW_W - 210, 84, 178 * frac, 10);
-
-  // Bottom-right: minimap.
-  drawMinimap(g, race);
+  // Top-right: speed and a speed bar.
+  panel(ctx, CANVAS_WIDTH - 236, 16, 220, 96);
+  ctx.textAlign = 'right';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 52px Arial, sans-serif';
+  ctx.fillText(String(kmh), CANVAS_WIDTH - 66, 70);
+  ctx.font = 'bold 16px Arial, sans-serif';
+  ctx.fillStyle = '#d7dee8';
+  ctx.fillText('km/h', CANVAS_WIDTH - 28, 70);
+  ctx.fillStyle = 'rgba(255,255,255,0.15)';
+  ctx.fillRect(CANVAS_WIDTH - 220, 88, 188, 10);
+  ctx.fillStyle = player.onBoost ? '#22d3ee' : '#ffd23e';
+  ctx.fillRect(CANVAS_WIDTH - 220, 88, 188 * Math.min(1, kmh / 210), 10);
+  if (player.onBoost) {
+    ctx.fillStyle = '#22d3ee';
+    ctx.font = 'bold 13px Arial, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('BOOST', CANVAS_WIDTH - 126, 34);
+  }
 
   // Bottom-left: controls hint.
-  g.fillStyle = 'rgba(255,255,255,0.75)';
-  g.font = '15px sans-serif';
-  g.textAlign = 'left';
-  g.fillText('Arrows / WASD drive  •  SPACE brake  •  R restart  •  M mute', 18, VIEW_H - 16);
+  ctx.textAlign = 'left';
+  ctx.font = 'bold 15px Arial, sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.fillText('Arrows / WASD drive · Space brake · R restart · M mute', 18, CANVAS_HEIGHT - 18);
 
-  // Countdown lights.
-  if (race.state === 'countdown') {
-    const lit = Math.ceil(race.countdown); // 3, 2, 1
-    g.fillStyle = 'rgba(0,0,0,0.45)';
-    g.fillRect(0, 0, VIEW_W, VIEW_H);
-    for (let i = 0; i < 3; i += 1) {
-      g.beginPath();
-      g.arc(VIEW_W / 2 - 70 + i * 70, VIEW_H / 2 - 40, 26, 0, Math.PI * 2);
-      g.fillStyle = i < lit ? '#ff2e2e' : '#3a0d0d';
-      g.fill();
-      g.strokeStyle = '#000';
-      g.lineWidth = 3;
-      g.stroke();
+  drawMinimap(ctx, game);
+}
+
+function drawMinimap(ctx, game) {
+  const { track, cars, race } = game;
+  const boxW = 250;
+  const boxH = 168;
+  const x0 = CANVAS_WIDTH - boxW - 16;
+  const y0 = CANVAS_HEIGHT - boxH - 16;
+  panel(ctx, x0, y0, boxW, boxH);
+  const scale = Math.min((boxW - 24) / WORLD_WIDTH, (boxH - 24) / WORLD_HEIGHT);
+  const ox = x0 + (boxW - WORLD_WIDTH * scale) / 2;
+  const oy = y0 + (boxH - WORLD_HEIGHT * scale) / 2;
+  const toMap = (x, y) => [ox + x * scale, oy + y * scale];
+
+  ctx.strokeStyle = '#8b95a1';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  for (let i = 0; i <= track.count; i += 4) {
+    const s = track.samples[i % track.count];
+    const [mx, my] = toMap(s.x, s.y);
+    if (i === 0) ctx.moveTo(mx, my); else ctx.lineTo(mx, my);
+  }
+  ctx.closePath();
+  ctx.stroke();
+  // Finish marker on the minimap.
+  const [fx, fy] = toMap(track.samples[0].x, track.samples[0].y);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(fx - 5, fy - 5, 10, 10);
+  ctx.strokeStyle = '#111111';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(fx - 5, fy - 5, 10, 10);
+  // One dot per car; the player gets a ring.
+  for (const car of cars) {
+    const [mx, my] = toMap(car.x, car.y);
+    ctx.fillStyle = car.color;
+    ctx.beginPath();
+    ctx.arc(mx, my, car.isPlayer ? 6 : 4.5, 0, Math.PI * 2);
+    ctx.fill();
+    if (car.isPlayer) {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
     }
-    g.fillStyle = '#fff';
-    g.font = 'bold 44px sans-serif';
-    g.textAlign = 'center';
-    g.fillText(lit > 0 ? String(lit) : 'GO!', VIEW_W / 2, VIEW_H / 2 + 60);
   }
+  ctx.fillStyle = '#d7dee8';
+  ctx.font = 'bold 12px Arial, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('SUNSET COAST GP', x0 + 10, y0 + 16);
+}
 
-  // Banner (FINAL LAP / FINISH) — not over the results screen.
-  if (race.message && time < race.messageUntil && race.state !== 'finished') {
-    g.fillStyle = '#ffd23e';
-    g.font = 'bold 54px sans-serif';
-    g.textAlign = 'center';
-    g.fillText(race.message, VIEW_W / 2, 150);
+function drawCountdown(ctx, game) {
+  const t = game.countdownT;
+  const cx = CANVAS_WIDTH / 2;
+  // Three start lights: they light up 3 → 2 → 1, then go green.
+  const lit = t > 0 ? 4 - Math.ceil(t) : 0;
+  for (let i = 0; i < 3; i++) {
+    ctx.fillStyle = i < lit ? '#ff2e2e' : '#3a1111';
+    ctx.beginPath();
+    ctx.arc(cx - 56 + i * 56, 118, 22, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
   }
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 92px Arial, sans-serif';
+  ctx.lineWidth = 10;
+  ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+  const label = t > 0 ? String(Math.ceil(t)) : 'GO!';
+  ctx.strokeText(label, cx, 250);
+  ctx.fillStyle = t > 0 ? '#ffffff' : '#34d399';
+  ctx.fillText(label, cx, 250);
+}
 
-  // Title screen.
-  if (race.state === 'title') {
-    g.fillStyle = 'rgba(8,12,18,0.62)';
-    g.fillRect(0, 0, VIEW_W, VIEW_H);
-    g.fillStyle = '#ffd23e';
-    g.font = 'bold 64px sans-serif';
-    g.textAlign = 'center';
-    g.fillText('SUNSET COAST', VIEW_W / 2, 210);
-    g.fillStyle = '#fff';
-    g.fillText('GRAND PRIX', VIEW_W / 2, 280);
-    g.font = '22px sans-serif';
-    g.fillStyle = '#cfe3ff';
-    g.fillText('3 laps  •  4 cars  •  coast circuit — stay on the asphalt, mind the hairpin', VIEW_W / 2, 330);
-    g.fillStyle = '#fff';
-    g.font = 'bold 28px sans-serif';
-    g.fillText('Press ENTER or click to race', VIEW_W / 2, 420);
-    g.font = '18px sans-serif';
-    g.fillStyle = '#9fb4cc';
-    g.fillText('You are the yellow #7 car. Boost pads glow cyan on the main straight.', VIEW_W / 2, 460);
-  }
-
-  // Results screen.
-  if (race.state === 'finished' && race.results) {
-    g.fillStyle = 'rgba(8,12,18,0.72)';
-    g.fillRect(0, 0, VIEW_W, VIEW_H);
-    g.fillStyle = '#ffd23e';
-    g.font = 'bold 48px sans-serif';
-    g.textAlign = 'center';
-    g.fillText('RACE COMPLETE', VIEW_W / 2, 130);
-    const rows = race.results;
-    rows.forEach((car, i) => {
-      const y = 200 + i * 52;
-      g.fillStyle = car.isPlayer ? '#ffd23e' : '#fff';
-      g.font = 'bold 26px sans-serif';
-      g.textAlign = 'left';
-      g.fillText(`${i + 1}.  ${car.name}`, VIEW_W / 2 - 220, y);
-      g.textAlign = 'right';
-      g.fillText(car.finished ? formatTime(car.finishTime) : 'DNF', VIEW_W / 2 + 220, y);
-    });
-    g.fillStyle = '#cfe3ff';
-    g.font = '22px sans-serif';
-    g.textAlign = 'center';
-    const p = race.results.find((c) => c.isPlayer);
-    g.fillText(`Your best lap ${formatTime(p.bestLap)}  •  Press R to race again`, VIEW_W / 2, 200 + rows.length * 52 + 30);
+function drawBanner(ctx, text, subtext) {
+  const cx = CANVAS_WIDTH / 2;
+  ctx.textAlign = 'center';
+  ctx.font = 'bold 64px Arial, sans-serif';
+  ctx.lineWidth = 12;
+  ctx.strokeStyle = 'rgba(0,0,0,0.65)';
+  ctx.strokeText(text, cx, 150);
+  ctx.fillStyle = '#ffd23e';
+  ctx.fillText(text, cx, 150);
+  if (subtext) {
+    ctx.font = 'bold 24px Arial, sans-serif';
+    ctx.lineWidth = 6;
+    ctx.strokeText(subtext, cx, 190);
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(subtext, cx, 190);
   }
 }
 
-function drawMinimap(g, race) {
-  const mw = 230;
-  const mh = 150;
-  const x0 = VIEW_W - mw - 16;
-  const y0 = VIEW_H - mh - 16;
-  panel(g, x0, y0, mw, mh);
-  const sx = (mw - 24) / WORLD.width;
-  const sy = (mh - 24) / WORLD.height;
-  const s = Math.min(sx, sy);
-  const ox = x0 + 12 + (mw - 24 - WORLD.width * s) / 2;
-  const oy = y0 + 12 + (mh - 24 - WORLD.height * s) / 2;
-  g.strokeStyle = '#8b93a3';
-  g.lineWidth = 5;
-  g.lineJoin = 'round';
-  g.beginPath();
-  for (let i = 0; i <= SAMPLE_COUNT; i += 1) {
-    const p = SAMPLES[i % SAMPLE_COUNT];
-    const px = ox + p.x * s;
-    const py = oy + p.y * s;
-    if (i === 0) g.moveTo(px, py);
-    else g.lineTo(px, py);
+function drawTitleScreen(ctx) {
+  ctx.fillStyle = 'rgba(8,12,18,0.62)';
+  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffd23e';
+  ctx.font = 'bold 84px Arial, sans-serif';
+  ctx.fillText('SUNSET COAST', CANVAS_WIDTH / 2, 240);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 56px Arial, sans-serif';
+  ctx.fillText('GRAND PRIX', CANVAS_WIDTH / 2, 310);
+  ctx.fillStyle = '#d7dee8';
+  ctx.font = 'bold 22px Arial, sans-serif';
+  ctx.fillText('4 open-wheelers · 3 laps · one coastal circuit', CANVAS_WIDTH / 2, 360);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 28px Arial, sans-serif';
+  ctx.fillText('Press ENTER or click to start', CANVAS_WIDTH / 2, 440);
+  ctx.fillStyle = '#aeb8c4';
+  ctx.font = '19px Arial, sans-serif';
+  ctx.fillText('Arrows / WASD — drive    Space — brake    R — restart    M — mute', CANVAS_WIDTH / 2, 490);
+  ctx.fillText('Watch the kerbs, ride the cyan boost pads, mind the hairpin.', CANVAS_WIDTH / 2, 522);
+}
+
+function drawResultsScreen(ctx, game) {
+  const { results } = game;
+  ctx.fillStyle = 'rgba(8,12,18,0.68)';
+  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+  const w = 620;
+  const h = 120 + results.length * 52;
+  const x = (CANVAS_WIDTH - w) / 2;
+  const y = (CANVAS_HEIGHT - h) / 2;
+  panel(ctx, x, y, w, h);
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffd23e';
+  ctx.font = 'bold 44px Arial, sans-serif';
+  ctx.fillText('RACE COMPLETE', CANVAS_WIDTH / 2, y + 62);
+  ctx.textAlign = 'left';
+  ctx.font = 'bold 24px Arial, sans-serif';
+  results.forEach((row, i) => {
+    const ry = y + 108 + i * 52;
+    ctx.fillStyle = row.car.isPlayer ? '#ffd23e' : '#ffffff';
+    ctx.fillText(`${row.position}.`, x + 36, ry);
+    ctx.fillText(row.car.name, x + 90, ry);
+    ctx.textAlign = 'right';
+    if (row.finished) {
+      ctx.fillStyle = '#d7dee8';
+      ctx.fillText(formatTime(row.totalTime), x + w - 190, ry);
+      ctx.fillText(`best ${formatTime(row.bestLap)}`, x + w - 36, ry);
+    } else {
+      ctx.fillStyle = '#f87171';
+      ctx.fillText('DNF', x + w - 36, ry);
+    }
+    ctx.textAlign = 'left';
+  });
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#aeb8c4';
+  ctx.font = '19px Arial, sans-serif';
+  ctx.fillText('Press R to race again', CANVAS_WIDTH / 2, y + h - 24);
+}
+
+/** Draw one frame: world, particles, cars, HUD, and the screen for the
+ *  current phase (title / countdown / banners / results). */
+export function drawGameFrame(renderer, game) {
+  const { ctx, camera } = renderer;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#22303c';
+  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+  ctx.setTransform(
+    camera.zoom, 0, 0, camera.zoom,
+    CANVAS_WIDTH / 2 - camera.x * camera.zoom,
+    CANVAS_HEIGHT / 2 - camera.y * camera.zoom,
+  );
+  ctx.drawImage(renderer.worldCanvas, 0, 0);
+  drawSkidsAndDust(ctx, renderer);
+  for (const car of game.cars) drawCar(ctx, car);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+  if (game.phase === 'title') {
+    drawTitleScreen(ctx);
+    return;
   }
-  g.closePath();
-  g.stroke();
-  // Finish marker.
-  const f = SAMPLES[0];
-  g.fillStyle = '#fff';
-  g.fillRect(ox + f.x * s - 4, oy + f.y * s - 4, 8, 8);
-  // Car dots.
-  for (const car of race.cars) {
-    g.fillStyle = car.color;
-    g.beginPath();
-    g.arc(ox + car.x * s, oy + car.y * s, car.isPlayer ? 6 : 4.5, 0, Math.PI * 2);
-    g.fill();
-    g.strokeStyle = '#000';
-    g.lineWidth = 1;
-    g.stroke();
+  drawHud(ctx, game);
+  if (game.phase === 'countdown') drawCountdown(ctx, game);
+  if (game.phase === 'racing') {
+    const s = game.race.states.get(game.player);
+    if (s.lap === 3 && !s.finished) drawBanner(ctx, 'FINAL LAP', 'One more lap — hold it together');
+  }
+  if (game.phase === 'finished') {
+    drawBanner(ctx, 'FINISH', game.results[0].car.isPlayer ? 'You win the Sunset Coast GP!' : `${game.results[0].car.name} takes the win`);
+    drawResultsScreen(ctx, game);
   }
 }

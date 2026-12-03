@@ -1,102 +1,167 @@
 // race.js — laps, timing, positions and results.
-//
-// A lap counts only after the car has passed the 25/50/75% checkpoints, so
-// reversing across the start line (or cutting the course) can't fake a lap.
-// Positions rank on continuous lap distance: completed laps, then metres.
+// Each car carries a CONTINUOUS distance along the lap: it starts negative on
+// the grid (behind the start line) and grows as the car moves. A lap counts
+// only after the car has passed the 25/50/75% checkpoints AND crossed the
+// finish line going forward — reversing across the line counts for nothing.
+// Positions rank by continuous distance, so the field order is always honest.
 
-import { TRACK_LENGTH, CHECKPOINTS, TOTAL_LAPS } from './track.js';
+import { nearestSampleIndex, normalAt, pointAtDistance } from './track.js';
 
-/** Fresh race state for a set of cars (player first). */
-export function makeRace(cars) {
-  return {
+export const TOTAL_LAPS = 3;
+
+// Grid slots, front to back: distance behind the line and lateral offset.
+const GRID_SLOTS = [
+  { behind: -35, lateral: 30 },
+  { behind: -75, lateral: -30 },
+  { behind: -115, lateral: 30 },
+  { behind: -155, lateral: -30 },
+];
+
+function mod(value, n) {
+  return ((value % n) + n) % n;
+}
+
+/** Place the cars on the grid (player last) and build the race state. */
+export function createRace(track, cars, playerCar) {
+  const race = {
+    track,
     cars,
-    state: 'title', // title | countdown | racing | finished
-    countdown: 0,
-    raceTime: 0,
-    results: null,
-    message: null, // banner text + expiry, e.g. FINAL LAP
-    messageUntil: 0,
+    playerCar,
+    time: 0,
+    playerFinished: false,
+    states: new Map(),
   };
-}
-
-export function startCountdown(race, seconds = 3) {
-  race.state = 'countdown';
-  race.countdown = seconds;
-  race.raceTime = 0;
-  race.results = null;
-  for (const car of race.cars) {
-    car.dist = 0;
-    car.lap = 0;
-    car.checkpoints = [false, false, false];
-    car.lapTimes = [];
-    car.bestLap = null;
-    car.finished = false;
-    car.finishTime = null;
+  for (let i = 0; i < cars.length; i++) {
+    const car = cars[i];
+    const slot = GRID_SLOTS[i];
+    const p = pointAtDistance(track, track.lapLength + slot.behind);
+    const n = normalAt(track, p.index);
+    car.x = p.x + n.x * slot.lateral;
+    car.y = p.y + n.y * slot.lateral;
+    car.angle = p.angle;
+    car.vx = 0;
+    car.vy = 0;
     car.speed = 0;
-    car.drift = 0;
+    car.trackIndex = p.index;
+    car.offTrack = false;
+    car.drifting = false;
+    car.prevRearLeft = null;
+    car.prevRearRight = null;
+    race.states.set(car, {
+      dist: slot.behind,
+      index: p.index,
+      lap: 1,
+      checkpoints: [false, false, false],
+      lapStart: 0,
+      lastLap: null,
+      bestLap: null,
+      finished: false,
+      finishTime: null,
+      position: i + 1,
+    });
   }
+  return race;
 }
 
-/** Advance one car's lap logic from its continuous distance. Returns 'lap' | 'finish' | null. */
-export function updateLap(car, race) {
-  const lapBase = car.lap * TRACK_LENGTH;
-  // Checkpoints: passed when the car has covered that fraction of this lap.
-  for (let i = 0; i < CHECKPOINTS.length; i += 1) {
-    if (car.dist >= lapBase + CHECKPOINTS[i]) car.checkpoints[i] = true;
-    else if (car.dist < lapBase + CHECKPOINTS[i] - 30) car.checkpoints[i] = false;
-  }
-  // Crossed the line with every checkpoint in hand: a lap is done.
-  if (car.dist >= lapBase + TRACK_LENGTH && car.checkpoints.every(Boolean)) {
-    const lapTime = race.raceTime - (car.lapStart ?? 0);
-    car.lapTimes.push(lapTime);
-    if (car.bestLap === null || lapTime < car.bestLap) car.bestLap = lapTime;
-    car.lap += 1;
-    car.lapStart = race.raceTime;
-    car.checkpoints = [false, false, false];
-    // dist stays continuous (it already includes every completed lap), so the
-    // next lap's thresholds are simply one TRACK_LENGTH further on.
-    if (car.lap >= TOTAL_LAPS && !car.finished) {
-      car.finished = true;
-      car.finishTime = race.raceTime;
-      return 'finish';
+/** Reset the race to the grid (restart with R). */
+export function resetRace(race) {
+  const { track, cars, playerCar } = race;
+  race.time = 0;
+  race.playerFinished = false;
+  race.states.clear();
+  const fresh = createRace(track, cars, playerCar);
+  race.states = fresh.states;
+}
+
+/** Continuous distance of a car (negative on the grid, grows past the line). */
+export function distanceOf(race, car) {
+  return race.states.get(car).dist;
+}
+
+export function stateOf(race, car) {
+  return race.states.get(car);
+}
+
+/** One race step: advance every car's continuous distance, check checkpoints
+ *  and the finish line, time laps, and rank positions. Call only while racing. */
+export function stepRace(race, dt) {
+  const { track, cars } = race;
+  const L = track.lapLength;
+  race.time += dt;
+  for (const car of cars) {
+    const s = race.states.get(car);
+    if (s.finished) continue;
+    const near = nearestSampleIndex(track, car.x, car.y, s.index);
+    let dIndex = near.index - s.index;
+    if (dIndex > track.count / 2) dIndex -= track.count;
+    if (dIndex < -track.count / 2) dIndex += track.count;
+    // A car's nearest sample can snap when it leaves the road; never credit
+    // more progress than the car could have driven this step.
+    const maxDelta = Math.abs(car.speed) * dt * 2 + 10;
+    let delta = dIndex * track.spacing;
+    if (delta > maxDelta) delta = maxDelta;
+    if (delta < -maxDelta) delta = -maxDelta;
+
+    const prevMod = mod(s.dist, L);
+    s.dist += delta;
+    const newMod = mod(s.dist, L);
+    s.index = near.index;
+
+    // Checkpoints, crossed going forward (a wrap can never cross one: they
+    // sit at 25/50/75% and a wrap jumps from >85% to <15%).
+    for (let k = 0; k < 3; k++) {
+      const t = track.checkpoints[k];
+      if (prevMod < t && newMod >= t) s.checkpoints[k] = true;
     }
-    return 'lap';
+
+    // Finish line, crossed going forward with every checkpoint behind us.
+    if (prevMod > 0.85 * L && newMod < 0.15 * L) {
+      if (s.checkpoints[0] && s.checkpoints[1] && s.checkpoints[2]) {
+        const lapTime = race.time - s.lapStart;
+        s.lastLap = lapTime;
+        if (s.bestLap === null || lapTime < s.bestLap) s.bestLap = lapTime;
+        s.lap += 1;
+        s.lapStart = race.time;
+        s.checkpoints = [false, false, false];
+        if (s.lap > TOTAL_LAPS) {
+          s.finished = true;
+          s.finishTime = race.time;
+          if (car === race.playerCar) race.playerFinished = true;
+        }
+      }
+    }
   }
-  return null;
+  // Positions rank by continuous distance.
+  const ranked = [...cars].sort((a, b) => race.states.get(b).dist - race.states.get(a).dist);
+  ranked.forEach((car, i) => { race.states.get(car).position = i + 1; });
 }
 
-/** 1-based position of `car` among all cars, by continuous lap distance. */
-export function positionOf(car, cars) {
-  let pos = 1;
-  for (const other of cars) {
-    if (other !== car && other.dist > car.dist) pos += 1;
-  }
-  return pos;
+/** Final standings: finishers by time first, then the rest by distance, DNF. */
+export function buildResults(race) {
+  const rows = race.cars.map((car) => {
+    const s = race.states.get(car);
+    return { car, state: s };
+  });
+  rows.sort((a, b) => {
+    if (a.state.finished && b.state.finished) return a.state.finishTime - b.state.finishTime;
+    if (a.state.finished) return -1;
+    if (b.state.finished) return 1;
+    return b.state.dist - a.state.dist;
+  });
+  return rows.map((row, i) => ({
+    position: i + 1,
+    car: row.car,
+    finished: row.state.finished,
+    totalTime: row.state.finished ? row.state.finishTime : null,
+    bestLap: row.state.bestLap,
+    lap: row.state.lap,
+  }));
 }
 
-/** All cars sorted for the results screen (finishers first, then by distance). */
-export function standings(cars) {
-  const score = (c) => (c.finished ? 1e9 - (c.finishTime ?? 0) : c.dist);
-  return [...cars].sort((a, b) => score(b) - score(a));
-}
-
-/** "1:23.45" from seconds. */
-export function formatTime(t) {
-  if (t === null || t === undefined || !Number.isFinite(t)) return '--:--.--';
-  const m = Math.floor(t / 60);
-  const s = t - m * 60;
+/** Format a time in seconds as M:SS.cc (or --:--.-- when null). */
+export function formatTime(seconds) {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return '--:--.--';
+  const m = Math.floor(seconds / 60);
+  const s = seconds - m * 60;
   return `${m}:${s.toFixed(2).padStart(5, '0')}`;
-}
-
-/** Final-lap / finish banners, set once per event. */
-export function noteLapEvent(race, car, event) {
-  if (!car.isPlayer) return;
-  if (event === 'lap' && car.lap === TOTAL_LAPS - 1) {
-    race.message = 'FINAL LAP';
-    race.messageUntil = race.raceTime + 2.5;
-  }
-  if (event === 'finish') {
-    race.message = 'FINISH!';
-    race.messageUntil = race.raceTime + 3;
-  }
 }

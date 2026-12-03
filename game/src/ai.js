@@ -1,73 +1,116 @@
-// ai.js — the three AI drivers: follow the centreline, brake for corners.
-//
-// Each AI car aims at a point a little way up the road, steers toward it, and
-// picks a target speed from how twisty the road ahead is. A per-car skill and a
-// wandering lateral offset keep them from driving in a perfect train, and a
-// touch of rubber-banding keeps the race honest without ever gifting a win.
+// ai.js — AI drivers.
+// Each AI steers toward a lookahead point on the centreline (with a slowly
+// wandering lane offset so the cars don't run in a train), brakes for corners
+// by how twisty the road ahead is, and rubber-bands gently to the player so
+// the field stays close for a whole race. The same driver also autopilots the
+// player's car for the deterministic ?shot= scenes.
 
-import { SAMPLES, SAMPLE_COUNT, pointAhead } from './track.js';
+import { headingChangeAhead, normalAt, tangentAngleAt } from './track.js';
+import { distanceOf } from './race.js';
 
-const SKILLS = [
-  { name: 'MIA', color: '#e33f2f', topSpeed: 205, lateral: -34, aggression: 0.95 },
-  { name: 'LEO', color: '#2f7fe3', topSpeed: 195, lateral: 26, aggression: 0.85 },
-  { name: 'NOVA', color: '#2fbf5a', topSpeed: 185, lateral: 44, aggression: 0.78 },
-];
-
-export function makeAiDrivers() {
-  return SKILLS.map((s) => ({ ...s }));
+function clamp(value, min, max) {
+  return value < min ? min : value > max ? max : value;
 }
 
-/**
- * Steering + throttle for one AI car this frame. `car` is the AI's car object,
- * `playerDist` the player's continuous lap distance (for rubber-banding).
- */
-export function aiInput(car, skill, playerDist, rng, dt) {
-  const speed = Math.abs(car.speed);
-  // Look further ahead the faster we go.
-  const lookAhead = 90 + speed * 0.45;
-  const target = pointAhead(car.sample, lookAhead);
-
-  // The target point slides sideways by this car's lane offset, which wanders
-  // slowly so the car doesn't sit on the racing line forever.
-  const lateral = skill.lateral + Math.sin(car.dist * 0.004 + skill.topSpeed) * 18;
-  const nx = Math.cos(target.angle + Math.PI / 2);
-  const ny = Math.sin(target.angle + Math.PI / 2);
-  const tx = target.x + nx * lateral;
-  const ty = target.y + ny * lateral;
-
-  // Steer toward the target: angle difference, clamped to full lock.
-  const want = Math.atan2(ty - car.y, tx - car.x);
-  let diff = want - car.angle;
-  while (diff > Math.PI) diff -= Math.PI * 2;
-  while (diff < -Math.PI) diff += Math.PI * 2;
-  const steer = Math.max(-1, Math.min(1, diff * 2.2));
-
-  // Target speed: slow for twisty road ahead, flat out on the straights.
-  const ahead = SAMPLES[(car.sample + Math.floor(lookAhead / 9)) % SAMPLE_COUNT];
-  const curve = ahead.curve;
-  let targetSpeed = skill.topSpeed * skill.aggression;
-  if (curve > 0.9) targetSpeed = 105;
-  else if (curve > 0.55) targetSpeed = 140;
-  else if (curve > 0.3) targetSpeed = 170;
-
-  // Rubber-band: a car far behind the player gets a little extra pace, a car
-  // far ahead eases off, so the pack never strings out into a procession.
-  const gap = playerDist - car.dist;
-  if (gap > 400) targetSpeed *= 1.08;
-  else if (gap < -400) targetSpeed *= 0.94;
-
-  // Throttle or brake toward the target speed; never reverse.
-  let throttle = 0;
-  if (speed < targetSpeed) throttle = 1;
-  else if (speed > targetSpeed + 40) throttle = -0.7;
-  // A hard corner while fast: brake earlier rather than drift wide.
-  if (curve > 0.9 && speed > 145) throttle = -1;
-
-  return { throttle, steer };
+function wrapAngle(angle) {
+  while (angle > Math.PI) angle -= Math.PI * 2;
+  while (angle < -Math.PI) angle += Math.PI * 2;
+  return angle;
 }
 
-/** The same driver, used to steer the player's car in screenshot scenes. */
-export function autopilotInput(car, dt) {
-  const skill = { name: 'AUTO', color: car.color, topSpeed: 195, lateral: 0, aggression: 0.9 };
-  return aiInput(car, skill, car.dist, Math.random, dt);
+/** Make a driver for a car. `skill` scales target speed (0.97–1.03);
+ *  `phase` staggers the lane wander so each car picks its own line, and
+ *  `baseLane` is the car's preferred side of the road. */
+export function createAiDriver(car, skill, phase, baseLane) {
+  return { car, skill, phase, baseLane: baseLane || 0, lane: 0, time: 0 };
+}
+
+/** Target speed from how twisty the road ahead is: flat out on straights,
+ *  a lift for sweepers, hard braking for hairpins. */
+export function targetSpeedForCorner(track, index, skill) {
+  const turn = headingChangeAhead(track, index, 170);
+  let speed;
+  if (turn > 1.1) speed = 68;
+  else if (turn > 0.65) speed = 108;
+  else if (turn > 0.35) speed = 148;
+  else speed = 198;
+  return speed * skill;
+}
+
+/** Drive one step. Returns { up, down, brake, steer } for stepCarPhysics.
+ *  `race` supplies the continuous distances for rubber-banding (optional);
+ *  `cars` lets the driver see traffic ahead and avoid sitting on a bumper. */
+export function driveAi(driver, car, track, race, dt, cars) {
+  driver.time += dt;
+  const fx = Math.cos(car.angle);
+  const fy = Math.sin(car.angle);
+
+  // The car ahead, if any: close, in front of us, and in our path.
+  let ahead = null;
+  if (cars) {
+    for (const other of cars) {
+      if (other === car) continue;
+      const dx = other.x - car.x;
+      const dy = other.y - car.y;
+      const d = Math.hypot(dx, dy);
+      if (d > 85 || d === 0) continue;
+      const forward = (dx * fx + dy * fy) / d;
+      if (forward < 0.55) continue;
+      // Lateral offset of the other car: + means on our left.
+      const lateral = dx * -fy + dy * fx;
+      if (!ahead || d < ahead.d) ahead = { other, d, lateral };
+    }
+  }
+
+  // Lane: our preferred side, wandering slowly — or the opposite side of a
+  // car we are about to run into, so we go around it instead of pushing it.
+  let targetLane = driver.baseLane + Math.sin(driver.time * 0.12 + driver.phase) * 18;
+  if (ahead) targetLane = -Math.sign(ahead.lateral || 1) * 34;
+  driver.lane += (targetLane - driver.lane) * Math.min(1, dt * 0.5);
+
+  const idx = car.trackIndex;
+  const lookahead = 90 + Math.abs(car.speed) * 0.9;
+  const targetIndex = (idx + Math.round(lookahead / track.spacing)) % track.count;
+  const point = track.samples[targetIndex];
+  const n = normalAt(track, targetIndex);
+  const tx = point.x + n.x * driver.lane;
+  const ty = point.y + n.y * driver.lane;
+
+  const desired = Math.atan2(ty - car.y, tx - car.x);
+  const diff = wrapAngle(desired - car.angle);
+  const steer = clamp(diff * 2.2, -1, 1);
+
+  let targetSpeed = targetSpeedForCorner(track, idx, driver.skill);
+
+  // Rubber-banding: a car far behind the player gets a little extra pace,
+  // one far ahead eases off. Keeps the field close without feeling rigged.
+  if (race && race.playerCar && race.playerCar !== car) {
+    const playerDist = distanceOf(race, race.playerCar);
+    const myDist = distanceOf(race, car);
+    if (playerDist - myDist > 300) targetSpeed *= 1.07;
+    else if (myDist - playerDist > 300) targetSpeed *= 0.95;
+  }
+
+  const input = { up: false, down: false, brake: false, steer };
+  if (Math.abs(diff) > 1.5 && Math.abs(car.speed) < 8) {
+    // Facing the wrong way at a crawl: reverse out of it.
+    input.down = true;
+  } else if (ahead && car.speed > ahead.other.speed + 5) {
+    // Lift off rather than drive into the car ahead.
+    input.brake = car.speed > ahead.other.speed + 25;
+  } else if (car.speed < targetSpeed) {
+    input.up = true;
+  } else if (car.speed > targetSpeed + 12) {
+    input.brake = true;
+  }
+  return input;
+}
+
+/** Build the four drivers (three AI rivals plus an autopilot for the player,
+ *  used by the ?shot= scenes). Order matches the grid: MIA, LEO, NOVA, YOU. */
+export function createDrivers(cars) {
+  const skills = [1.03, 1.0, 0.97, 1.0];
+  const phases = [0.4, 2.1, 4.0, 5.5];
+  const baseLanes = [18, -18, 8, -8];
+  return cars.map((car, i) => createAiDriver(car, skills[i], phases[i], baseLanes[i]));
 }
